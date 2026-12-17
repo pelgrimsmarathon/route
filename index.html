@@ -114,6 +114,9 @@
   .poi .pt { color:var(--mut); font-size:12px; }
   .poi:hover .pn { color:var(--acc); }
   .poi .pb { flex:1; min-width:0; }
+  .poi .pd { color:var(--ink); font-size:12.5px; margin-top:3px; line-height:1.4; }
+  .poipop .pdesc { margin:6px 0 2px; max-height:180px; overflow:auto; line-height:1.4; }
+  .poipop .src { font-size:11px; color:var(--mut); }
   .poi .star { flex:0 0 auto; border:none; background:none; font-size:22px; line-height:1; padding:0 2px; color:#c9a000; cursor:pointer; }
   .poim { width:26px; height:26px; border-radius:50%; background:#fff; border:2px solid #7a3fb0; font-size:13px; line-height:22px; text-align:center; box-shadow:0 1px 3px rgba(0,0,0,.35); }
   .poipop a { display:inline-block; margin:4px 8px 0 0; font-weight:600; }
@@ -181,7 +184,7 @@
       </div>
       <label class="chk" id="poiAllRow"><input type="checkbox" id="poiAll"> Ook wegkruisen, gedenktekens en kunstwerken</label>
       <label class="chk"><input type="checkbox" id="poiGpx"> Meesturen in de GPX (de getoonde lijst)</label>
-      <div id="poiStatus" class="hint">Kerken, kapellen, kastelen, molens, uitzichtpunten en musea tot 300 m van de route (uit OpenStreetMap). <i>Top 10</i> kiest de belangrijkste; met de ☆ stel je <i>Mijn keuze</i> zelf samen.</div>
+      <div id="poiStatus" class="hint">Kerken, kapellen, kastelen, molens, uitzichtpunten en musea tot 300 m van de route (uit OpenStreetMap). <i>Top 10</i> kiest de belangrijkste; met de ☆ stel je <i>Mijn keuze</i> zelf samen. Waar Wikipedia iets weet, staat er een korte beschrijving bij.</div>
       <div id="poiList"></div>
     </fieldset>
 
@@ -764,7 +767,7 @@
   // ---------- bezienswaardigheden langs de route (OpenStreetMap) ----------
   const POI_R = 300;
   const poiLayer = L.layerGroup().addTo(map);
-  let pois = [], poiSig = null;
+  let pois = [], poiSig = null, poiRender = 0;
   function routeSig() {
     if (!routePts || routePts.length < 2) return null;
     const a = routePts[0], b = routePts[routePts.length - 1];
@@ -799,6 +802,65 @@
     if (w) { const m = String(w).match(/^([a-z-]{2,}):(.+)$/); return m ? `https://${m[1]}.wikipedia.org/wiki/${encodeURIComponent(m[2].replace(/ /g, '_'))}` : `https://nl.wikipedia.org/wiki/${encodeURIComponent(String(w).replace(/ /g, '_'))}`; }
     if (t.wikidata && /^Q\d+$/.test(t.wikidata)) return `https://www.wikidata.org/wiki/${t.wikidata}`;
     return null;
+  }
+  // Korte beschrijving uit Wikipedia (via de wikipedia- of wikidata-tag in OpenStreetMap); onthouden voor onderweg.
+  function wpInfo(t) {
+    const w = t.wikipedia || (t['wikipedia:nl'] ? 'nl:' + t['wikipedia:nl'] : null);
+    if (!w) return null;
+    const m = String(w).match(/^([a-z-]{2,}):(.+)$/);
+    return m ? { lang: m[1], title: m[2] } : { lang: 'nl', title: String(w) };
+  }
+  const wpUrl = wp => `https://${wp.lang}.wikipedia.org/wiki/${encodeURIComponent(wp.title.replace(/ /g, '_'))}`;
+  const descCache = store.get('poiDesc', {});
+  const descPending = new Map();
+  let descQueue = Promise.resolve();
+  function shortText(s, n = 220) {
+    if (!s || s.length <= n) return s || '';
+    const parts = s.match(/[^.!?]+[.!?]+(\s|$)/g) || [s];
+    let out = '';
+    for (const p of parts) { if (out && (out + p).length > n) break; out += p; }
+    return out.length > n + 80 ? s.slice(0, n).replace(/\s+\S*$/, '') + '…' : out.trim();
+  }
+  async function fetchDesc(x) {
+    let wp = x.wp, short = null, text = null;
+    if ((!wp || wp.lang !== 'nl') && x.wd) {
+      try {
+        const r = await fetch(`https://www.wikidata.org/w/api.php?action=wbgetentities&ids=${x.wd}&props=descriptions|sitelinks&languages=nl|en&sitefilter=nlwiki|enwiki&format=json&origin=*`);
+        const e = ((await r.json()).entities || {})[x.wd] || {}, sl = e.sitelinks || {}, ds = e.descriptions || {};
+        if (sl.nlwiki) wp = { lang: 'nl', title: sl.nlwiki.title };
+        else if (!wp && sl.enwiki) wp = { lang: 'en', title: sl.enwiki.title };
+        short = (ds.nl || ds.en || {}).value || null;
+      } catch (e) { /* geen wikidata */ }
+    }
+    if (wp) {
+      try {
+        const r = await fetch(`https://${wp.lang}.wikipedia.org/api/rest_v1/page/summary/${encodeURIComponent(wp.title.replace(/ /g, '_'))}`);
+        if (r.ok) { const js = await r.json(); if (js.type !== 'disambiguation' && js.extract) text = js.extract; }
+      } catch (e) { /* geen wikipedia */ }
+    }
+    return { t: text || (short ? short.charAt(0).toUpperCase() + short.slice(1) + '.' : ''), u: wp ? wpUrl(wp) : null };
+  }
+  function getDesc(x) {
+    if (descCache[x.id]) return Promise.resolve(descCache[x.id]);
+    if (!x.wp && !x.wd) return Promise.resolve(null);
+    if (descPending.has(x.id)) return descPending.get(x.id);
+    const pr = descQueue.then(() => fetchDesc(x)).then(d => {
+      descCache[x.id] = d;
+      const keys = Object.keys(descCache); if (keys.length > 400) for (const k of keys.slice(0, keys.length - 400)) delete descCache[k];
+      store.set('poiDesc', descCache);
+      return d;
+    }).catch(() => null).finally(() => descPending.delete(x.id));
+    descQueue = pr; descPending.set(x.id, pr);
+    return pr;
+  }
+  function popupHtml(x) {
+    const d = descCache[x.id], wiki = x.wiki || (d && d.u);
+    const links = [];
+    if (wiki) links.push(`<a href="${esc(wiki)}" target="_blank" rel="noopener">Wikipedia</a>`);
+    if (x.web && /^https?:\/\//.test(x.web)) links.push(`<a href="${esc(x.web)}" target="_blank" rel="noopener">Website</a>`);
+    links.push(`<a href="https://www.google.com/maps/search/?api=1&query=${x.p[0].toFixed(6)},${x.p[1].toFixed(6)}" target="_blank" rel="noopener">Google Maps</a>`);
+    return `<div class="poipop"><b>${esc(x.name)}</b><br>${esc(x.label)} · km ${x.km.toFixed(1)}${x.dist > 60 ? ` · ${Math.round(x.dist)} m van de route` : ''}` +
+      (d && d.t ? `<div class="pdesc">${esc(shortText(d.t, 700))}</div><div class="src">Bron: Wikipedia</div>` : '<br>') + links.join('') + '</div>';
   }
   function clearPois(msg) {
     pois = []; poiSig = null; poiLayer.clearLayers(); $('poiList').innerHTML = '';
@@ -843,14 +905,15 @@
       const p = [lat, lon];
       let bi = 0, bd = Infinity;
       routePts.forEach((r, i) => { const d = hav(r, p); if (d < bd - 1) { bd = d; bi = i; } });
-      out.push({ id: el.type + el.id, name, emoji: ty[0], label: ty[1], hi: !!(ty[2] || wiki), wiki, web: t.website || t['contact:website'] || null, p, km: c[bi] / 1000, dist: bd });
+      out.push({ id: el.type + el.id, name, emoji: ty[0], label: ty[1], hi: !!(ty[2] || wiki), wiki, web: t.website || t['contact:website'] || null, p, km: c[bi] / 1000, dist: bd,
+        wp: wpInfo(t), wd: t.wikidata && /^Q\d+$/.test(t.wikidata) ? t.wikidata : null });
     }
     out.sort((a, b) => a.km - b.km);
     pois = [];
     for (const x of out) { // dubbelingen (zelfde naam als gebouw én als punt) samenvoegen
       const y = pois.find(y => y.name === x.name && hav(y.p, x.p) < 200);
       if (!y) { pois.push(x); continue; }
-      y.wiki = y.wiki || x.wiki; y.web = y.web || x.web; y.hi = y.hi || x.hi;
+      y.wiki = y.wiki || x.wiki; y.web = y.web || x.web; y.hi = y.hi || x.hi; y.wp = y.wp || x.wp; y.wd = y.wd || x.wd;
     }
     poiSig = sig;
     renderPois();
@@ -878,7 +941,7 @@
     return base.slice().sort((a, b) => poiScore(b) - poiScore(a)).slice(0, POI_TOP).sort((a, b) => a.km - b.km);
   }
   function renderPois() {
-    poiLayer.clearLayers();
+    poiLayer.clearLayers(); poiRender++;
     const box = $('poiList'), scroll = box.scrollTop, mode = poiMode(), picks = pickSet();
     $('pickLbl').textContent = picks.size ? `Mijn keuze (${picks.size})` : 'Mijn keuze';
     $('poiAllRow').style.display = mode === 'all' ? '' : 'none';
@@ -891,17 +954,16 @@
       : 'Nog niets gekozen. Ga naar <i>Top 10</i> of <i>Alles</i> en tik op ☆ bij wat je wilt zien.';
     box.innerHTML = '';
     for (const x of list) {
-      const links = [];
-      if (x.wiki) links.push(`<a href="${esc(x.wiki)}" target="_blank" rel="noopener">Wikipedia</a>`);
-      if (x.web && /^https?:\/\//.test(x.web)) links.push(`<a href="${esc(x.web)}" target="_blank" rel="noopener">Website</a>`);
-      links.push(`<a href="https://www.google.com/maps/search/?api=1&query=${x.p[0].toFixed(6)},${x.p[1].toFixed(6)}" target="_blank" rel="noopener">Google Maps</a>`);
       const m = L.marker(x.p, { icon: L.divIcon({ className: '', html: `<div class="poim">${x.emoji}</div>`, iconSize: [26, 26], iconAnchor: [13, 13] }) })
-        .bindPopup(`<div class="poipop"><b>${esc(x.name)}</b><br>${esc(x.label)} · km ${x.km.toFixed(1)}${x.dist > 60 ? ` · ${Math.round(x.dist)} m van de route` : ''}<br>${links.join('')}</div>`)
+        .bindPopup(popupHtml(x), { maxWidth: 300 })
         .addTo(poiLayer);
       const d = document.createElement('div'); d.className = 'poi';
       const picked = picks.has(x.id);
-      d.innerHTML = `<div class="pk">${x.km.toFixed(1)} km</div><div class="pb"><div class="pn">${x.emoji} ${esc(x.name)}</div><div class="pt">${esc(x.label)}${x.dist > 60 ? ` · ${Math.round(x.dist)} m van de route` : ''}${x.wiki ? ' · Wikipedia' : ''}</div></div><button class="star" title="${picked ? 'Uit mijn keuze halen' : 'Aan mijn keuze toevoegen'}" aria-label="${picked ? 'Uit mijn keuze halen' : 'Aan mijn keuze toevoegen'}">${picked ? '★' : '☆'}</button>`;
+      d.innerHTML = `<div class="pk">${x.km.toFixed(1)} km</div><div class="pb"><div class="pn">${x.emoji} ${esc(x.name)}</div><div class="pt">${esc(x.label)}${x.dist > 60 ? ` · ${Math.round(x.dist)} m van de route` : ''}</div><div class="pd"></div></div><button class="star" title="${picked ? 'Uit mijn keuze halen' : 'Aan mijn keuze toevoegen'}" aria-label="${picked ? 'Uit mijn keuze halen' : 'Aan mijn keuze toevoegen'}">${picked ? '★' : '☆'}</button>`;
       d.querySelector('.star').onclick = ev => { ev.stopPropagation(); togglePick(x.id); };
+      const pd = d.querySelector('.pd'), my = poiRender;
+      const showDesc = desc => { if (my !== poiRender || !desc) return; pd.textContent = shortText(desc.t); m.setPopupContent(popupHtml(x)); };
+      if (descCache[x.id]) showDesc(descCache[x.id]); else getDesc(x).then(showDesc);
       d.onclick = () => { map.setView(x.p, 16); m.openPopup(); if (window.innerWidth <= 760) $('map').scrollIntoView({ behavior: 'smooth' }); };
       box.appendChild(d);
     }
@@ -1075,7 +1137,7 @@
     const sp = supplyPoint();
     if (sp) wpts += `<wpt lat="${sp.p[0].toFixed(6)}" lon="${sp.p[1].toFixed(6)}"><name>Bevoorrading</name></wpt>\n`;
     if ($('poiGpx').checked && poiSig === routeSig()) for (const x of shownPois())
-      wpts += `<wpt lat="${x.p[0].toFixed(6)}" lon="${x.p[1].toFixed(6)}"><name>${esc(x.name)}</name><desc>${esc(x.label)}</desc></wpt>\n`;
+      wpts += `<wpt lat="${x.p[0].toFixed(6)}" lon="${x.p[1].toFixed(6)}"><name>${esc(x.name)}</name><desc>${esc(x.label + (descCache[x.id] && descCache[x.id].t ? ': ' + shortText(descCache[x.id].t, 200) : ''))}</desc></wpt>\n`;
     wpts += `<wpt lat="${e[0].toFixed(6)}" lon="${e[1].toFixed(6)}"><name>Finish</name></wpt>\n`;
     const trkpts = routePts.map(p => `<trkpt lat="${p[0].toFixed(6)}" lon="${p[1].toFixed(6)}">${p[2] != null ? `<ele>${(+p[2]).toFixed(1)}</ele>` : ''}</trkpt>`).join('\n');
     return `<?xml version="1.0" encoding="UTF-8"?>
