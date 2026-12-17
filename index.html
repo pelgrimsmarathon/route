@@ -113,6 +113,8 @@
   .poi .pn { font-weight:700; color:var(--ink); }
   .poi .pt { color:var(--mut); font-size:12px; }
   .poi:hover .pn { color:var(--acc); }
+  .poi .pb { flex:1; min-width:0; }
+  .poi .star { flex:0 0 auto; border:none; background:none; font-size:22px; line-height:1; padding:0 2px; color:#c9a000; cursor:pointer; }
   .poim { width:26px; height:26px; border-radius:50%; background:#fff; border:2px solid #7a3fb0; font-size:13px; line-height:22px; text-align:center; box-shadow:0 1px 3px rgba(0,0,0,.35); }
   .poipop a { display:inline-block; margin:4px 8px 0 0; font-weight:600; }
   .nav a.go { flex:0 0 auto; padding:8px 11px; border-radius:6px; background:var(--acc); color:#fff; font-weight:700; font-size:13px; text-decoration:none; white-space:nowrap; }
@@ -172,9 +174,14 @@
     <fieldset>
       <legend>Bezienswaardigheden</legend>
       <div class="btns" style="margin-top:0"><button id="poiBtn" class="primary" disabled>Zoek langs de route</button></div>
-      <label class="chk"><input type="checkbox" id="poiAll"> Ook wegkruisen, gedenktekens en kunstwerken</label>
-      <label class="chk"><input type="checkbox" id="poiGpx"> Meesturen in de GPX (als punten in WorkOutDoors)</label>
-      <div id="poiStatus" class="hint">Kerken, kapellen, kastelen, molens, uitzichtpunten en musea tot 300 m van de route (uit OpenStreetMap). Tik op een regel om hem op de kaart te zien.</div>
+      <div class="seg" style="margin-top:10px">
+        <label><input type="radio" name="poiMode" value="top" checked><span>Top 10</span></label>
+        <label><input type="radio" name="poiMode" value="all"><span>Alles</span></label>
+        <label><input type="radio" name="poiMode" value="pick"><span id="pickLbl">Mijn keuze</span></label>
+      </div>
+      <label class="chk" id="poiAllRow"><input type="checkbox" id="poiAll"> Ook wegkruisen, gedenktekens en kunstwerken</label>
+      <label class="chk"><input type="checkbox" id="poiGpx"> Meesturen in de GPX (de getoonde lijst)</label>
+      <div id="poiStatus" class="hint">Kerken, kapellen, kastelen, molens, uitzichtpunten en musea tot 300 m van de route (uit OpenStreetMap). <i>Top 10</i> kiest de belangrijkste; met de ☆ stel je <i>Mijn keuze</i> zelf samen.</div>
       <div id="poiList"></div>
     </fieldset>
 
@@ -848,15 +855,40 @@
     poiSig = sig;
     renderPois();
   }
-  function shownPois() { return pois.filter(x => x.hi || $('poiAll').checked); }
+  // Selectie: Top 10 (automatisch op belang), Alles, of Mijn keuze (zelf aangevinkt met ☆, per etappenummer onthouden).
+  const POI_TOP = 10;
+  const POI_W = { 'Kasteel': 3, 'Basiliek': 3, 'Kathedraal': 3, 'Ruïne': 3, 'Landhuis': 2, 'Museum': 2, 'Uitzichtpunt': 2, 'Stadspoort': 2, 'Kerk': 2,
+    'Historische toren': 1, 'Windmolen': 1, 'Watermolen': 1, 'Kapel': 1, 'Archeologische plek': 1, 'Bezienswaardigheid': 1 };
+  const poiScore = x => (POI_W[x.label] || 0) + (x.wiki ? 3 : 0) - x.dist / 150;
+  const poiMode = () => (document.querySelector('input[name=poiMode]:checked') || {}).value || 'top';
+  { const el = document.querySelector(`input[name=poiMode][value=${store.get('poiMode', 'top')}]`); if (el) el.checked = true; }
+  let poiPicks = store.get('poiPicks', {});
+  const pickSet = () => new Set(poiPicks[supplyKey()] || []);
+  function togglePick(id) {
+    const s = pickSet();
+    if (s.has(id)) s.delete(id); else s.add(id);
+    poiPicks[supplyKey()] = [...s]; store.set('poiPicks', poiPicks);
+    renderPois();
+  }
+  function shownPois() {
+    const mode = poiMode();
+    if (mode === 'pick') { const s = pickSet(); return pois.filter(x => s.has(x.id)); }
+    const base = pois.filter(x => x.hi || (mode === 'all' && $('poiAll').checked));
+    if (mode === 'all') return base;
+    return base.slice().sort((a, b) => poiScore(b) - poiScore(a)).slice(0, POI_TOP).sort((a, b) => a.km - b.km);
+  }
   function renderPois() {
     poiLayer.clearLayers();
-    const box = $('poiList');
+    const box = $('poiList'), scroll = box.scrollTop, mode = poiMode(), picks = pickSet();
+    $('pickLbl').textContent = picks.size ? `Mijn keuze (${picks.size})` : 'Mijn keuze';
+    $('poiAllRow').style.display = mode === 'all' ? '' : 'none';
     if (!poiSig) { box.innerHTML = ''; return; }
-    const list = shownPois(), extra = pois.length - list.length;
-    $('poiStatus').innerHTML = list.length
-      ? `${list.length} bezienswaardigheden tot ${POI_R} m van de route${extra ? ` (+${extra} wegkruisen, gedenktekens e.d. verborgen)` : ''}. Tik op een regel voor de kaart.`
-      : `Niets gevonden tot ${POI_R} m van de route${extra ? ` (${extra} wegkruisen e.d. verborgen)` : ''}.`;
+    const list = shownPois(), hidden = pois.filter(x => !x.hi).length;
+    $('poiStatus').innerHTML = !pois.length ? `Niets gevonden tot ${POI_R} m van de route.`
+      : mode === 'top' ? `De ${list.length} belangrijkste van ${pois.length} bezienswaardigheden tot ${POI_R} m van de route. Tik op ☆ om er een aan <i>Mijn keuze</i> toe te voegen.`
+      : mode === 'all' ? `${list.length} bezienswaardigheden tot ${POI_R} m van de route${!$('poiAll').checked && hidden ? ` (+${hidden} wegkruisen, gedenktekens e.d. verborgen)` : ''}. Tik op ☆ om te kiezen.`
+      : list.length ? `${list.length} zelf gekozen. Tik op ★ om er een weg te halen.`
+      : 'Nog niets gekozen. Ga naar <i>Top 10</i> of <i>Alles</i> en tik op ☆ bij wat je wilt zien.';
     box.innerHTML = '';
     for (const x of list) {
       const links = [];
@@ -867,12 +899,17 @@
         .bindPopup(`<div class="poipop"><b>${esc(x.name)}</b><br>${esc(x.label)} · km ${x.km.toFixed(1)}${x.dist > 60 ? ` · ${Math.round(x.dist)} m van de route` : ''}<br>${links.join('')}</div>`)
         .addTo(poiLayer);
       const d = document.createElement('div'); d.className = 'poi';
-      d.innerHTML = `<div class="pk">${x.km.toFixed(1)} km</div><div><div class="pn">${x.emoji} ${esc(x.name)}</div><div class="pt">${esc(x.label)}${x.dist > 60 ? ` · ${Math.round(x.dist)} m van de route` : ''}${x.wiki ? ' · Wikipedia' : ''}</div></div>`;
+      const picked = picks.has(x.id);
+      d.innerHTML = `<div class="pk">${x.km.toFixed(1)} km</div><div class="pb"><div class="pn">${x.emoji} ${esc(x.name)}</div><div class="pt">${esc(x.label)}${x.dist > 60 ? ` · ${Math.round(x.dist)} m van de route` : ''}${x.wiki ? ' · Wikipedia' : ''}</div></div><button class="star" title="${picked ? 'Uit mijn keuze halen' : 'Aan mijn keuze toevoegen'}" aria-label="${picked ? 'Uit mijn keuze halen' : 'Aan mijn keuze toevoegen'}">${picked ? '★' : '☆'}</button>`;
+      d.querySelector('.star').onclick = ev => { ev.stopPropagation(); togglePick(x.id); };
       d.onclick = () => { map.setView(x.p, 16); m.openPopup(); if (window.innerWidth <= 760) $('map').scrollIntoView({ behavior: 'smooth' }); };
       box.appendChild(d);
     }
+    box.scrollTop = scroll;
   }
+  document.querySelectorAll('input[name=poiMode]').forEach(r => r.addEventListener('change', () => { store.set('poiMode', poiMode()); $('poiList').scrollTop = 0; renderPois(); }));
   $('poiBtn').onclick = findPois;
+  renderPois();
   $('poiAll').addEventListener('change', () => { saveSettings(); renderPois(); });
   $('poiGpx').addEventListener('change', saveSettings);
 
