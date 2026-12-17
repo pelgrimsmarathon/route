@@ -101,6 +101,12 @@
   #detail .video iframe { position:absolute; inset:0; width:100%; height:100%; border:0; border-radius:8px; }
   #detail .links a { display:inline-block; margin:6px 8px 0 0; padding:7px 11px; border:1px solid #cfcfd6; border-radius:6px; color:var(--acc); font-weight:600; font-size:13px; text-decoration:none; }
   a { color:var(--acc); }
+  .nav { display:flex; gap:10px; align-items:center; padding:9px 0; }
+  .nav + .nav { border-top:1px solid var(--line); }
+  .nav .pin { flex:0 0 auto; }
+  .nav .addr { flex:1; min-width:0; font-size:13px; line-height:1.35; color:var(--mut); }
+  .nav .addr b { display:block; font-size:14px; color:var(--ink); }
+  .nav a.go { flex:0 0 auto; padding:8px 11px; border-radius:6px; background:var(--acc); color:#fff; font-weight:700; font-size:13px; text-decoration:none; white-space:nowrap; }
   @media (max-width:760px) {
     #app { flex-direction:column-reverse; }
     #panel { width:100%; height:56%; border-right:none; border-top:1px solid var(--line); }
@@ -141,6 +147,17 @@
         <button id="gpxBtn" disabled>Download GPX</button>
       </div>
       <div class="hint">Op de iPhone: <i>Delen</i> → <i>WorkOutDoors</i>. Op de Mac: download en AirDrop naar je iPhone. De route synct daarna naar je Watch.</div>
+    </fieldset>
+
+    <fieldset>
+      <legend>Met de auto</legend>
+      <div id="navList" class="hint">Nog geen route.</div>
+      <label class="chk"><input type="checkbox" id="supplyOn" checked> Bevoorradingspunt (B) onderweg</label>
+      <div class="btns">
+        <button id="navShare" class="gold" disabled>Deel adressen</button>
+        <button id="supplyReset">B terug naar halverwege</button>
+      </div>
+      <div class="hint"><i>Navigeer</i> opent Google Maps met de autoroute erheen. De <b>B</b> staat standaard halverwege; versleep hem op de kaart naar een plek waar de auto goed kan staan (hij blijft op de route). Met <i>Deel adressen</i> stuur je start, bevoorrading en finish met navigatielinks door, bv. via WhatsApp. Kijk even in Google Maps of de auto er echt kan komen: de route loopt soms over voetpaden.</div>
     </fieldset>
 
     <fieldset>
@@ -350,6 +367,8 @@
   const routeLine = L.polyline([], { color: '#1f4e8c', weight: 5 }).addTo(map);
   const kmLayer = L.layerGroup().addTo(map);
   const finishM = L.circleMarker([0, 0], { radius: 8, color: '#1f4e8c', fillColor: '#f5b800', fillOpacity: 1, weight: 3 });
+  const SUPPLY_COL = '#e07b00';
+  const supplyM = L.marker([0, 0], { draggable: true, icon: icon('B', SUPPLY_COL), zIndexOffset: 500 });
 
   const ll = m => { const p = m.getLatLng(); return [+p.lat.toFixed(6), +p.lng.toFixed(6)]; };
   function save() { state = { start: ll(startM), end: ll(endM), via: viaMs.map(ll) }; store.set('points', state); }
@@ -360,7 +379,7 @@
   const hasFinish = () => hav(ll(startM), ll(endM)) < 150000; // richtpunt ver weg (Santiago) = geen finish gekozen
 
   // ---------- instellingen ----------
-  const textIds = ['stageNo', 'target', 'stageName', 'profile'], boolIds = ['followRef', 'refReverse', 'kmMarks'];
+  const textIds = ['stageNo', 'target', 'stageName', 'profile'], boolIds = ['followRef', 'refReverse', 'kmMarks', 'supplyOn'];
   const settings = store.get('settings', {});
   for (const id of textIds) if (settings[id] != null) $(id).value = settings[id];
   for (const id of boolIds) if (settings[id] != null) $(id).checked = settings[id];
@@ -616,7 +635,7 @@
     renderProgress();
     const has = !!(routePts && routePts.length > 1);
     $('gpxBtn').disabled = $('shareBtn').disabled = !has;
-    if (!has) { fullLine.setLatLngs([]); routeLine.setLatLngs([]); map.removeLayer(finishM); return; }
+    if (!has) { fullLine.setLatLngs([]); routeLine.setLatLngs([]); map.removeLayer(finishM); map.removeLayer(supplyM); renderNav(); return; }
     routeLine.setLatLngs(routePts.map(p => [p[0], p[1]]));
     fullLine.setLatLngs(lastMode === 'own' && fullPts.length > routePts.length ? fullPts.map(p => [p[0], p[1]]) : []);
     const c = cumul(routePts), total = c[c.length - 1];
@@ -631,8 +650,90 @@
     let msg = '';
     $('stats').innerHTML = `<div class="tiles"><div>Afstand<b>${(total / 1000).toFixed(2)} km</b></div><div>Stijgen<b>${up ? Math.round(up) + ' m' : '–'}</b></div><div>Route<b style="font-size:15px;padding-top:5px">${lastMode === 'ref' ? 'Officieel' : 'Eigen'}</b></div></div>
       <div class="hint" style="margin-top:0">Finish (gele stip): ${end[0].toFixed(5)}, ${end[1].toFixed(5)}</div>` + msg + note;
+    drawSupply(); renderNav();
     if (fit) map.fitBounds(routeLine.getBounds(), { padding: [30, 30], maxZoom: 14 });
   }
+
+  // ---------- met de auto: start, bevoorrading, finish ----------
+  // Bevoorradingspunt: afstand langs de route (m), per etappenummer onthouden; standaard halverwege.
+  let supplyKm = store.get('supplyKm', null);
+  const supplyKey = () => String($('stageNo').value);
+  function supplyPoint() {
+    if (!$('supplyOn').checked || !routePts || routePts.length < 2) return null;
+    const c = cumul(routePts), total = c[c.length - 1];
+    let m = total / 2;
+    if (supplyKm && supplyKm.key === supplyKey() && supplyKm.m > 200 && supplyKm.m < total - 200) m = supplyKm.m;
+    return { p: pointAt(routePts, c, m), m };
+  }
+  function drawSupply() {
+    const sp = supplyPoint();
+    if (!sp) { map.removeLayer(supplyM); return; }
+    supplyM.setLatLng([sp.p[0], sp.p[1]]).addTo(map);
+    supplyM.unbindTooltip().bindTooltip(`Bevoorrading · ${(sp.m / 1000).toFixed(1)} km`);
+  }
+  supplyM.on('dragend', () => { // vastklikken op het dichtstbijzijnde punt van de route
+    if (!routePts || routePts.length < 2) return;
+    const q = ll(supplyM), c = cumul(routePts);
+    let bi = 0, bd = Infinity;
+    routePts.forEach((p, i) => { const d = hav(p, q); if (d < bd) { bd = d; bi = i; } });
+    supplyKm = { key: supplyKey(), m: c[bi] }; store.set('supplyKm', supplyKm);
+    drawSupply(); renderNav();
+  });
+  const navUrl = p => `https://www.google.com/maps/dir/?api=1&destination=${p[0].toFixed(6)},${p[1].toFixed(6)}&travelmode=driving`;
+  const geoCache = new Map(), geoDone = new Map();
+  let geoQueue = Promise.resolve();
+  const geoKey = p => p[0].toFixed(4) + ',' + p[1].toFixed(4);
+  function revGeo(p) { // adres bij een punt (Nominatim, max. 1 verzoek per seconde)
+    const k = geoKey(p);
+    if (geoCache.has(k)) return geoCache.get(k);
+    const pr = geoQueue.then(() => new Promise(r => setTimeout(r, geoCache.size ? 1100 : 0))).then(async () => {
+      const r = await fetch(`https://nominatim.openstreetmap.org/reverse?format=jsonv2&zoom=18&addressdetails=1&accept-language=nl&lat=${p[0].toFixed(6)}&lon=${p[1].toFixed(6)}`);
+      if (!r.ok) throw new Error('HTTP ' + r.status);
+      const js = await r.json(), a = js.address || {};
+      const street = [a.road || a.pedestrian || a.footway || a.path || a.cycleway || a.track, a.house_number].filter(Boolean).join(' ');
+      const place = a.village || a.town || a.city || a.hamlet || a.suburb || a.municipality || '';
+      const res = { line1: street || js.name || place, line2: [a.postcode, place].filter(Boolean).join(' ') };
+      geoDone.set(k, res);
+      return res;
+    }).catch(() => { geoCache.delete(k); return null; });
+    geoQueue = pr; geoCache.set(k, pr);
+    return pr;
+  }
+  const fmtAddr = (a, sep) => a ? a.line1 + (a.line2 && a.line2 !== a.line1 ? sep + a.line2 : '') : '';
+  function navItems() {
+    const s = routePts[0], e = routePts[routePts.length - 1];
+    const out = [{ t: 'S', col: '#1f4e8c', name: 'Start · ' + $('startName').textContent, p: s }];
+    const sp = supplyPoint();
+    if (sp) out.push({ t: 'B', col: SUPPLY_COL, name: `Bevoorrading · na ${(sp.m / 1000).toFixed(1)} km`, p: sp.p });
+    out.push({ t: 'F', col: '#242428', name: `Finish · na ${(len(routePts) / 1000).toFixed(1)} km`, p: e });
+    return out;
+  }
+  let navSeq = 0;
+  function renderNav() {
+    const box = $('navList'), my = ++navSeq;
+    if (!routePts || routePts.length < 2) { box.className = 'hint'; box.innerHTML = 'Nog geen route.'; $('navShare').disabled = true; return; }
+    const items = navItems();
+    box.className = ''; $('navShare').disabled = false;
+    box.innerHTML = items.map((it, i) => `<div class="nav"><div class="pin" style="background:${it.col}">${it.t}</div><div class="addr"><b>${esc(it.name)}</b><span id="addr${i}">${esc(fmtAddr(geoDone.get(geoKey(it.p)), ', ') || 'Adres opzoeken…')}</span></div><a class="go" href="${esc(navUrl(it.p))}" target="_blank" rel="noopener">🚗 Navigeer</a></div>`).join('');
+    items.forEach((it, i) => revGeo(it.p).then(a => {
+      if (my !== navSeq) return;
+      const el = $('addr' + i); if (!el) return;
+      el.textContent = a ? fmtAddr(a, ', ') : `${it.p[0].toFixed(5)}, ${it.p[1].toFixed(5)}`;
+    }));
+  }
+  $('navShare').onclick = async () => {
+    if (!routePts || routePts.length < 2) return;
+    const items = navItems();
+    const text = `${$('stageName').value.trim() || defaultName()}\n\n` + items.map(it => {
+      const a = geoDone.get(geoKey(it.p));
+      return `${it.name}\n${a ? fmtAddr(a, ', ') + '\n' : ''}${navUrl(it.p)}`;
+    }).join('\n\n');
+    if (navigator.share) { try { await navigator.share({ title: 'Adressen etappe', text }); } catch (e) { /* geannuleerd */ } return; }
+    try { await navigator.clipboard.writeText(text); $('navShare').textContent = 'Gekopieerd ✓'; setTimeout(() => { $('navShare').textContent = 'Deel adressen'; }, 2000); }
+    catch (e) { prompt('Kopieer de adressen:', text); }
+  };
+  $('supplyOn').addEventListener('change', () => { saveSettings(); drawSupply(); renderNav(); });
+  $('supplyReset').onclick = () => { supplyKm = null; store.set('supplyKm', null); if (!$('supplyOn').checked) { $('supplyOn').checked = true; saveSettings(); } drawSupply(); renderNav(); };
 
   // ---------- voortgang & gelopen etappes ----------
   let walked = [];   // uit etappes/etappes.json (gedeeld, beheerd via Claude/GitHub)
@@ -710,6 +811,7 @@
       if (store.get('startFrom', null) !== key) { // nieuwe gelopen etappe: nummer ophogen en finish wissen
         $('stageNo').value = (l.nr || walked.length) + 1; $('stageNo').dispatchEvent(new Event('input'));
         endM.setLatLng(SANTIAGO); $('q').value = '';
+        supplyKm = null; store.set('supplyKm', null);
         store.set('startFrom', key);
       }
       save(); map.setView([e[0], e[1]], 11);
@@ -792,6 +894,8 @@
       const p = pointAt(routePts, c, k);
       wpts += `<wpt lat="${p[0].toFixed(6)}" lon="${p[1].toFixed(6)}"><name>${k / 1000} km</name></wpt>\n`;
     }
+    const sp = supplyPoint();
+    if (sp) wpts += `<wpt lat="${sp.p[0].toFixed(6)}" lon="${sp.p[1].toFixed(6)}"><name>Bevoorrading</name></wpt>\n`;
     wpts += `<wpt lat="${e[0].toFixed(6)}" lon="${e[1].toFixed(6)}"><name>Finish</name></wpt>\n`;
     const trkpts = routePts.map(p => `<trkpt lat="${p[0].toFixed(6)}" lon="${p[1].toFixed(6)}">${p[2] != null ? `<ele>${(+p[2]).toFixed(1)}</ele>` : ''}</trkpt>`).join('\n');
     return `<?xml version="1.0" encoding="UTF-8"?>
