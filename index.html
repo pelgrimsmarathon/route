@@ -106,6 +106,15 @@
   .nav .pin { flex:0 0 auto; }
   .nav .addr { flex:1; min-width:0; font-size:13px; line-height:1.35; color:var(--mut); }
   .nav .addr b { display:block; font-size:14px; color:var(--ink); }
+  #poiList { max-height:340px; overflow:auto; margin-top:6px; }
+  .poi { display:flex; gap:10px; align-items:flex-start; padding:8px 2px; border-top:1px solid var(--line); cursor:pointer; font-size:13px; line-height:1.35; }
+  .poi:first-child { border-top:none; }
+  .poi .pk { flex:0 0 52px; font-weight:800; color:var(--acc); white-space:nowrap; }
+  .poi .pn { font-weight:700; color:var(--ink); }
+  .poi .pt { color:var(--mut); font-size:12px; }
+  .poi:hover .pn { color:var(--acc); }
+  .poim { width:26px; height:26px; border-radius:50%; background:#fff; border:2px solid #7a3fb0; font-size:13px; line-height:22px; text-align:center; box-shadow:0 1px 3px rgba(0,0,0,.35); }
+  .poipop a { display:inline-block; margin:4px 8px 0 0; font-weight:600; }
   .nav a.go { flex:0 0 auto; padding:8px 11px; border-radius:6px; background:var(--acc); color:#fff; font-weight:700; font-size:13px; text-decoration:none; white-space:nowrap; }
   @media (max-width:760px) {
     #app { flex-direction:column-reverse; }
@@ -158,6 +167,15 @@
         <button id="supplyReset">B terug naar halverwege</button>
       </div>
       <div class="hint"><i>Navigeer</i> opent Google Maps met de autoroute erheen. De <b>B</b> staat standaard halverwege; versleep hem op de kaart naar een plek waar de auto goed kan staan (hij blijft op de route). Met <i>Deel adressen</i> stuur je start, bevoorrading en finish met navigatielinks door, bv. via WhatsApp. Kijk even in Google Maps of de auto er echt kan komen: de route loopt soms over voetpaden.</div>
+    </fieldset>
+
+    <fieldset>
+      <legend>Bezienswaardigheden</legend>
+      <div class="btns" style="margin-top:0"><button id="poiBtn" class="primary" disabled>Zoek langs de route</button></div>
+      <label class="chk"><input type="checkbox" id="poiAll"> Ook wegkruisen, gedenktekens en kunstwerken</label>
+      <label class="chk"><input type="checkbox" id="poiGpx"> Meesturen in de GPX (als punten in WorkOutDoors)</label>
+      <div id="poiStatus" class="hint">Kerken, kapellen, kastelen, molens, uitzichtpunten en musea tot 300 m van de route (uit OpenStreetMap). Tik op een regel om hem op de kaart te zien.</div>
+      <div id="poiList"></div>
     </fieldset>
 
     <fieldset>
@@ -379,7 +397,7 @@
   const hasFinish = () => hav(ll(startM), ll(endM)) < 150000; // richtpunt ver weg (Santiago) = geen finish gekozen
 
   // ---------- instellingen ----------
-  const textIds = ['stageNo', 'target', 'stageName', 'profile'], boolIds = ['followRef', 'refReverse', 'kmMarks', 'supplyOn'];
+  const textIds = ['stageNo', 'target', 'stageName', 'profile'], boolIds = ['followRef', 'refReverse', 'kmMarks', 'supplyOn', 'poiAll', 'poiGpx'];
   const settings = store.get('settings', {});
   for (const id of textIds) if (settings[id] != null) $(id).value = settings[id];
   for (const id of boolIds) if (settings[id] != null) $(id).checked = settings[id];
@@ -634,7 +652,8 @@
     kmLayer.clearLayers();
     renderProgress();
     const has = !!(routePts && routePts.length > 1);
-    $('gpxBtn').disabled = $('shareBtn').disabled = !has;
+    $('gpxBtn').disabled = $('shareBtn').disabled = $('poiBtn').disabled = !has;
+    if (poiSig && poiSig !== routeSig()) clearPois('Route gewijzigd: tik op <i>Zoek langs de route</i> om opnieuw te zoeken.');
     if (!has) { fullLine.setLatLngs([]); routeLine.setLatLngs([]); map.removeLayer(finishM); map.removeLayer(supplyM); renderNav(); return; }
     routeLine.setLatLngs(routePts.map(p => [p[0], p[1]]));
     fullLine.setLatLngs(lastMode === 'own' && fullPts.length > routePts.length ? fullPts.map(p => [p[0], p[1]]) : []);
@@ -734,6 +753,128 @@
   };
   $('supplyOn').addEventListener('change', () => { saveSettings(); drawSupply(); renderNav(); });
   $('supplyReset').onclick = () => { supplyKm = null; store.set('supplyKm', null); if (!$('supplyOn').checked) { $('supplyOn').checked = true; saveSettings(); } drawSupply(); renderNav(); };
+
+  // ---------- bezienswaardigheden langs de route (OpenStreetMap) ----------
+  const POI_R = 300;
+  const poiLayer = L.layerGroup().addTo(map);
+  let pois = [], poiSig = null;
+  function routeSig() {
+    if (!routePts || routePts.length < 2) return null;
+    const a = routePts[0], b = routePts[routePts.length - 1];
+    return `${routePts.length}|${a[0].toFixed(5)},${a[1].toFixed(5)}|${b[0].toFixed(5)},${b[1].toFixed(5)}`;
+  }
+  function poiType(t) { // [emoji, omschrijving, highlight]
+    const h = t.historic || '', tr = t.tourism || '', b = t.building || '', am = t.amenity || '', mm = t.man_made || '';
+    if (h === 'castle' || b === 'castle') return ['🏰', 'Kasteel', 1];
+    if (h === 'manor') return ['🏰', 'Landhuis', 1];
+    if (h === 'ruins') return ['🏚️', 'Ruïne', 1];
+    if (b === 'basilica') return ['⛪', 'Basiliek', 1];
+    if (b === 'cathedral') return ['⛪', 'Kathedraal', 1];
+    if (b === 'chapel' || h === 'wayside_chapel') return ['⛪', 'Kapel', 1];
+    if (b === 'church' || h === 'church' || am === 'place_of_worship') return ['⛪', 'Kerk', 1];
+    if (mm === 'windmill' || h === 'windmill') return ['🌬️', 'Windmolen', 1];
+    if (mm === 'watermill' || h === 'watermill' || h === 'mill') return ['💧', 'Watermolen', 1];
+    if (h === 'city_gate') return ['🏛️', 'Stadspoort', 1];
+    if (h === 'tower' || mm === 'tower' && t.historic) return ['🏛️', 'Historische toren', 1];
+    if (tr === 'viewpoint') return ['👀', 'Uitzichtpunt', 1];
+    if (tr === 'museum') return ['🏛️', 'Museum', 1];
+    if (h === 'archaeological_site') return ['🏺', 'Archeologische plek', 1];
+    if (tr === 'attraction') return ['⭐', 'Bezienswaardigheid', 1];
+    if (h === 'monument') return ['🗿', 'Monument', 0];
+    if (h === 'memorial') return ['🎖️', 'Gedenkteken', 0];
+    if (h === 'wayside_shrine') return ['✝️', 'Kapelletje', 0];
+    if (h === 'wayside_cross') return ['✝️', 'Wegkruis', 0];
+    if (tr === 'artwork') return ['🎨', 'Kunstwerk', 0];
+    return null;
+  }
+  function wikiUrl(t) {
+    const w = t.wikipedia || t['wikipedia:nl'];
+    if (w) { const m = String(w).match(/^([a-z-]{2,}):(.+)$/); return m ? `https://${m[1]}.wikipedia.org/wiki/${encodeURIComponent(m[2].replace(/ /g, '_'))}` : `https://nl.wikipedia.org/wiki/${encodeURIComponent(String(w).replace(/ /g, '_'))}`; }
+    if (t.wikidata && /^Q\d+$/.test(t.wikidata)) return `https://www.wikidata.org/wiki/${t.wikidata}`;
+    return null;
+  }
+  function clearPois(msg) {
+    pois = []; poiSig = null; poiLayer.clearLayers(); $('poiList').innerHTML = '';
+    if (msg) $('poiStatus').innerHTML = msg;
+  }
+  async function findPois() {
+    if (!routePts || routePts.length < 2) return;
+    const sig = routeSig(), c = cumul(routePts), total = c[c.length - 1];
+    const samp = [];
+    for (let m = 0; m < total; m += 250) samp.push(pointAt(routePts, c, m));
+    samp.push(routePts[routePts.length - 1]);
+    const line = samp.map(p => `${p[0].toFixed(5)},${p[1].toFixed(5)}`).join(',');
+    const A = `(around:${POI_R},${line})`;
+    const q = `[out:json][timeout:90];(` +
+      `nwr${A}["historic"~"^(castle|manor|ruins|church|wayside_chapel|windmill|watermill|mill|city_gate|tower|archaeological_site|monument|memorial|wayside_shrine|wayside_cross)$"];` +
+      `nwr${A}["tourism"~"^(attraction|viewpoint|museum|artwork)$"];` +
+      `nwr${A}["amenity"="place_of_worship"];` +
+      `nwr${A}["building"~"^(church|chapel|cathedral|basilica|castle)$"];` +
+      `nwr${A}["man_made"~"^(windmill|watermill)$"];` +
+      `);out center tags;`;
+    $('poiBtn').disabled = true;
+    $('poiStatus').innerHTML = 'Bezienswaardigheden zoeken… (kan even duren)';
+    let js = null, lastErr = null;
+    for (const url of OVERPASS) {
+      try {
+        const r = await fetch(url, { method: 'POST', body: 'data=' + encodeURIComponent(q), headers: { 'Content-Type': 'application/x-www-form-urlencoded' } });
+        if (!r.ok) throw new Error('HTTP ' + r.status);
+        js = await r.json(); break;
+      } catch (e) { lastErr = e; }
+    }
+    $('poiBtn').disabled = !(routePts && routePts.length > 1);
+    if (!js) { $('poiStatus').innerHTML = `<span class="warn">Zoeken mislukt (${esc(lastErr && lastErr.message || 'geen verbinding')}). Probeer het straks opnieuw.</span>`; return; }
+    if (routeSig() !== sig) return; // route intussen veranderd
+    const out = [];
+    for (const el of js.elements || []) {
+      const t = el.tags || {}, lat = el.lat != null ? el.lat : el.center && el.center.lat, lon = el.lon != null ? el.lon : el.center && el.center.lon;
+      if (lat == null || lon == null) continue;
+      const ty = poiType(t); if (!ty) continue;
+      const wiki = wikiUrl(t);
+      const name = t['name:nl'] || t.name || (wiki || t.tourism === 'viewpoint' ? ty[1] : null);
+      if (!name) continue;
+      const p = [lat, lon];
+      let bi = 0, bd = Infinity;
+      routePts.forEach((r, i) => { const d = hav(r, p); if (d < bd - 1) { bd = d; bi = i; } });
+      out.push({ id: el.type + el.id, name, emoji: ty[0], label: ty[1], hi: !!(ty[2] || wiki), wiki, web: t.website || t['contact:website'] || null, p, km: c[bi] / 1000, dist: bd });
+    }
+    out.sort((a, b) => a.km - b.km);
+    pois = [];
+    for (const x of out) { // dubbelingen (zelfde naam als gebouw én als punt) samenvoegen
+      const y = pois.find(y => y.name === x.name && hav(y.p, x.p) < 200);
+      if (!y) { pois.push(x); continue; }
+      y.wiki = y.wiki || x.wiki; y.web = y.web || x.web; y.hi = y.hi || x.hi;
+    }
+    poiSig = sig;
+    renderPois();
+  }
+  function shownPois() { return pois.filter(x => x.hi || $('poiAll').checked); }
+  function renderPois() {
+    poiLayer.clearLayers();
+    const box = $('poiList');
+    if (!poiSig) { box.innerHTML = ''; return; }
+    const list = shownPois(), extra = pois.length - list.length;
+    $('poiStatus').innerHTML = list.length
+      ? `${list.length} bezienswaardigheden tot ${POI_R} m van de route${extra ? ` (+${extra} wegkruisen, gedenktekens e.d. verborgen)` : ''}. Tik op een regel voor de kaart.`
+      : `Niets gevonden tot ${POI_R} m van de route${extra ? ` (${extra} wegkruisen e.d. verborgen)` : ''}.`;
+    box.innerHTML = '';
+    for (const x of list) {
+      const links = [];
+      if (x.wiki) links.push(`<a href="${esc(x.wiki)}" target="_blank" rel="noopener">Wikipedia</a>`);
+      if (x.web && /^https?:\/\//.test(x.web)) links.push(`<a href="${esc(x.web)}" target="_blank" rel="noopener">Website</a>`);
+      links.push(`<a href="https://www.google.com/maps/search/?api=1&query=${x.p[0].toFixed(6)},${x.p[1].toFixed(6)}" target="_blank" rel="noopener">Google Maps</a>`);
+      const m = L.marker(x.p, { icon: L.divIcon({ className: '', html: `<div class="poim">${x.emoji}</div>`, iconSize: [26, 26], iconAnchor: [13, 13] }) })
+        .bindPopup(`<div class="poipop"><b>${esc(x.name)}</b><br>${esc(x.label)} · km ${x.km.toFixed(1)}${x.dist > 60 ? ` · ${Math.round(x.dist)} m van de route` : ''}<br>${links.join('')}</div>`)
+        .addTo(poiLayer);
+      const d = document.createElement('div'); d.className = 'poi';
+      d.innerHTML = `<div class="pk">${x.km.toFixed(1)} km</div><div><div class="pn">${x.emoji} ${esc(x.name)}</div><div class="pt">${esc(x.label)}${x.dist > 60 ? ` · ${Math.round(x.dist)} m van de route` : ''}${x.wiki ? ' · Wikipedia' : ''}</div></div>`;
+      d.onclick = () => { map.setView(x.p, 16); m.openPopup(); if (window.innerWidth <= 760) $('map').scrollIntoView({ behavior: 'smooth' }); };
+      box.appendChild(d);
+    }
+  }
+  $('poiBtn').onclick = findPois;
+  $('poiAll').addEventListener('change', () => { saveSettings(); renderPois(); });
+  $('poiGpx').addEventListener('change', saveSettings);
 
   // ---------- voortgang & gelopen etappes ----------
   let walked = [];   // uit etappes/etappes.json (gedeeld, beheerd via Claude/GitHub)
@@ -896,6 +1037,8 @@
     }
     const sp = supplyPoint();
     if (sp) wpts += `<wpt lat="${sp.p[0].toFixed(6)}" lon="${sp.p[1].toFixed(6)}"><name>Bevoorrading</name></wpt>\n`;
+    if ($('poiGpx').checked && poiSig === routeSig()) for (const x of shownPois())
+      wpts += `<wpt lat="${x.p[0].toFixed(6)}" lon="${x.p[1].toFixed(6)}"><name>${esc(x.name)}</name><desc>${esc(x.label)}</desc></wpt>\n`;
     wpts += `<wpt lat="${e[0].toFixed(6)}" lon="${e[1].toFixed(6)}"><name>Finish</name></wpt>\n`;
     const trkpts = routePts.map(p => `<trkpt lat="${p[0].toFixed(6)}" lon="${p[1].toFixed(6)}">${p[2] != null ? `<ele>${(+p[2]).toFixed(1)}</ele>` : ''}</trkpt>`).join('\n');
     return `<?xml version="1.0" encoding="UTF-8"?>
