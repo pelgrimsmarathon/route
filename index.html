@@ -382,6 +382,68 @@
     return { pts, offset: n.d, stop: w.stop, reachedGoal, beyond, goalDist };
   }
 
+  // ---------- kortste weg over het hele netwerk van pelgrimsroutes (voor routes via een tussenpunt) ----------
+  // Knooppunten = alle punten van alle routes; verbindingen = de routes zelf, plus aansluitingen waar routes elkaar raken
+  // (gedeelde punten, ook midden op een stuk) of waar een stuk eindigt vlak bij een ander (tot JOIN m).
+  let net = null;
+  function buildNet() {
+    const P = [], seg = [], isEnd = [], adj = [];
+    const lat0 = refSegs.length ? refSegs[0][0][0] : 51, kx = 111320 * Math.cos(rad(lat0)), ky = 110540;
+    const d2 = (a, b) => { const x = (a[1] - b[1]) * kx, y = (a[0] - b[0]) * ky; return Math.sqrt(x * x + y * y); };
+    const link = (i, j, w) => { adj[i].push(j, w); adj[j].push(i, w); };
+    refSegs.forEach((s, si) => {
+      const base = P.length;
+      s.forEach((p, k) => {
+        P.push(p); seg.push(si); isEnd.push(k === 0 || k === s.length - 1); adj.push([]);
+        if (k) link(base + k - 1, base + k, d2(s[k - 1], p));
+      });
+    });
+    const fine = new Map(), coarse = new Map();
+    const fk = (p, dx, dy) => `${Math.floor(p[0] / 0.0003) + dx}_${Math.floor(p[1] / 0.00045) + dy}`;
+    P.forEach((p, i) => {
+      const a = fk(p, 0, 0); if (!fine.has(a)) fine.set(a, []); fine.get(a).push(i);
+      const b = cellKey(p, 0, 0); if (!coarse.has(b)) coarse.set(b, []); coarse.get(b).push(i);
+    });
+    P.forEach((p, i) => { // kruisingen: punten van verschillende routes binnen 20 m
+      for (let dx = -1; dx <= 1; dx++) for (let dy = -1; dy <= 1; dy++) {
+        const l = fine.get(fk(p, dx, dy)); if (!l) continue;
+        for (const j of l) if (j > i && seg[j] !== seg[i]) { const d = d2(p, P[j]); if (d < 20) link(i, j, d); }
+      }
+    });
+    P.forEach((p, i) => { // losse uiteinden: aansluiten op het dichtstbijzijnde punt van een ander stuk (tot JOIN m)
+      if (!isEnd[i]) return;
+      const best = new Map();
+      for (let dx = -1; dx <= 1; dx++) for (let dy = -1; dy <= 1; dy++) {
+        const l = coarse.get(cellKey(p, dx, dy)); if (!l) continue;
+        for (const j of l) if (seg[j] !== seg[i]) { const d = d2(p, P[j]); if (d < JOIN && (!best.has(seg[j]) || d < best.get(seg[j])[1])) best.set(seg[j], [j, d]); }
+      }
+      for (const [j, d] of best.values()) link(i, j, d + 5);
+    });
+    return { P, adj, d2, src: refSegs };
+  }
+  function netNearest(p) {
+    if (!net || net.src !== refSegs) net = buildNet();
+    let bi = -1, bd = Infinity;
+    net.P.forEach((q, i) => { const d = net.d2(p, q); if (d < bd) { bd = d; bi = i; } });
+    return { i: bi, d: bd };
+  }
+  function netPath(a, b) { // Dijkstra met binaire heap; geeft punten of null
+    const { P, adj } = net, n = P.length, dist = new Float64Array(n).fill(Infinity), prev = new Int32Array(n).fill(-1);
+    const hp = [], push = (d, i) => { hp.push([d, i]); let c = hp.length - 1; while (c) { const p = (c - 1) >> 1; if (hp[p][0] <= hp[c][0]) break; [hp[p], hp[c]] = [hp[c], hp[p]]; c = p; } };
+    const pop = () => { const t = hp[0], e = hp.pop(); if (hp.length) { hp[0] = e; let c = 0; for (;;) { const l = 2 * c + 1, r = l + 1; let m = c; if (l < hp.length && hp[l][0] < hp[m][0]) m = l; if (r < hp.length && hp[r][0] < hp[m][0]) m = r; if (m === c) break; [hp[m], hp[c]] = [hp[c], hp[m]]; c = m; } } return t; };
+    dist[a] = 0; push(0, a);
+    while (hp.length) {
+      const [d, i] = pop();
+      if (d > dist[i]) continue;
+      if (i === b) break;
+      const e = adj[i];
+      for (let k = 0; k < e.length; k += 2) { const j = e[k], nd = d + e[k + 1]; if (nd < dist[j]) { dist[j] = nd; prev[j] = i; push(nd, j); } }
+    }
+    if (!isFinite(dist[b])) return null;
+    const out = []; for (let i = b; i !== -1; i = prev[i]) out.push(P[i]);
+    return out.reverse();
+  }
+
   // ---------- kaart ----------
   const map = L.map('map', { preferCanvas: true, zoomControl: true });
   L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', { maxZoom: 19, attribution: '© OpenStreetMap-bijdragers' }).addTo(map);
@@ -621,12 +683,20 @@
       const r = await fetch('etappes/volgende.json?t=' + Date.now(), { cache: 'no-store' });
       if (!r.ok) return;
       const js = await r.json(), v = js && js.via;
-      if (!v || !isFinite(v.lat) || !isFinite(v.lon)) return;
+      if (!v || !(v.zoek || (isFinite(v.lat) && isFinite(v.lon)))) return;
       if (js.etappe != null && String(js.etappe) !== supplyKey()) return; // voorstel hoort bij een andere etappe
-      const key = `${v.lat},${v.lon},${v.naam || ''}`;
+      const key = `${v.zoek || ''}|${v.lat || ''},${v.lon || ''}|${v.naam || ''}`;
       if (store.get('viaSuggest', null) === key) return;
+      let p = isFinite(v.lat) && isFinite(v.lon) ? [+v.lat, +v.lon] : null;
+      if (v.zoek) { // adres opzoeken (precies), met lat/lon als reserve
+        try {
+          const g = await (await fetch('https://nominatim.openstreetmap.org/search?format=json&limit=1&accept-language=nl&q=' + encodeURIComponent(v.zoek))).json();
+          if (g && g[0]) p = [+(+g[0].lat).toFixed(6), +(+g[0].lon).toFixed(6)];
+        } catch (e) { /* reserve gebruiken */ }
+      }
+      if (!p) return;
       store.set('viaSuggest', key);
-      setVia([+v.lat, +v.lon], v.naam || ''); save(); renderVia(); autoRoute();
+      setVia(p, v.naam || ''); save(); renderVia(); autoRoute();
     } catch (e) { /* geen voorstel */ }
   }
 
@@ -707,25 +777,34 @@
       if ($('followRef').checked && refSegs) {
         lastMode = 'ref';
         if (via) {
-          // Stuk 1: van de start naar het tussenpunt, over welke pelgrimsroute dan ook.
-          let l1 = null, f1 = null;
-          freeSwitch = true;
-          try { f1 = followReference(start, via, 0, false, $('refReverse').checked, 1500); } finally { freeSwitch = false; }
-          if (f1 && f1.reachedGoal && f1.pts.length > 1) {
-            l1 = f1.pts;
-            if (f1.offset > 150) note += `<div class="warn">Startpunt ligt ${f1.offset < 2000 ? Math.round(f1.offset) + ' m' : (f1.offset / 1000).toFixed(1) + ' km'} naast de officiële route.</div>`;
-            if (f1.goalDist > 300) note += `<div class="hint">Tussenpunt ligt ${Math.round(f1.goalDist)} m naast de pelgrimsroute; de route gaat over het dichtstbijzijnde punt.</div>`;
-          } else {
+          // Kortste weg over alle geladen pelgrimsroutes samen: start → V, en (met finish) V → finish.
+          const s0 = netNearest(start), v0 = netNearest(via);
+          const fmtD = d => d < 2000 ? Math.round(d) + ' m' : (d / 1000).toFixed(1) + ' km';
+          if (s0.d > 150) note += `<div class="warn">Startpunt ligt ${fmtD(s0.d)} naast de officiële route.</div>`;
+          if (v0.d > 1500) note += `<div class="warn"><b>Let op:</b> er loopt geen (in OpenStreetMap bekende) pelgrimsroute langs de V; de dichtstbijzijnde ligt ${fmtD(v0.d)} verderop. De route gaat via dat punt. Zet de V op een pelgrimsroute (blauwe stippellijn) of haal hem weg.</div>`;
+          else if (v0.d > 300) note += `<div class="hint">Tussenpunt ligt ${fmtD(v0.d)} naast de pelgrimsroute; de route gaat over het dichtstbijzijnde punt.</div>`;
+          let l1 = netPath(s0.i, v0.i);
+          if (!l1 || l1.length < 2) {
             const o = await ownRoute([start, via]);
             if (my !== seqNo) return;
             l1 = o.pts; lastMode = 'mix';
-            note += `<div class="warn"><b>Let op:</b> naar het tussenpunt loopt geen aaneengesloten pelgrimsroute; dat stuk (${(len(l1) / 1000).toFixed(1)} km) is <b>eigen routering</b>. Zet de V op of vlak bij een pelgrimsroute om dat te voorkomen.</div>` + o.note;
+            note += `<div class="warn"><b>Let op:</b> de pelgrimsroutes naar het tussenpunt sluiten niet op elkaar aan; dat stuk (${(len(l1) / 1000).toFixed(1)} km) is <b>eigen routering</b>. Zet de V op dezelfde pelgrimsroute of haal hem weg.</div>` + o.note;
           }
-          // Stuk 2: van het tussenpunt verder naar de finish (of tot de afstand vol is).
           const rest = target - len(l1);
-          if (cut && rest <= 50) pts = l1;
+          if (toGoal) {
+            const g0 = netNearest(goal);
+            const l2 = l1 && lastMode === 'ref' ? netPath(v0.i, g0.i) : null;
+            if (l2 && l2.length > 1) {
+              pts = l1.concat(l2.slice(1));
+              if (g0.d > 300) note += `<div class="hint">Finish op het punt van de route het dichtst bij het richtpunt (${fmtD(g0.d)} ervandaan).</div>`;
+              if (len(pts) < target - 50) note += `<div class="warn">Route is ${(len(pts) / 1000).toFixed(1)} km, korter dan de minimale afstand. Zet de finish verder weg.</div>`;
+            } else {
+              const r2 = refLeg(l1[l1.length - 1], goal, Math.max(rest, 0), cut, toGoal, 'Tussenpunt', len(l1));
+              pts = l1.concat(r2.pts.slice(1)); note += r2.note;
+            }
+          } else if (rest <= 50) pts = l1;
           else {
-            const r2 = refLeg(l1[l1.length - 1], goal, Math.max(rest, 0), cut, toGoal, 'Tussenpunt', len(l1));
+            const r2 = refLeg(l1[l1.length - 1], goal, rest, cut, toGoal, 'Tussenpunt', len(l1));
             pts = l1.concat(r2.pts.slice(1)); note += r2.note;
           }
         } else {
