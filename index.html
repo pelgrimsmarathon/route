@@ -148,6 +148,14 @@
       </div>
       <div id="results"></div>
       <div class="hint">Of tik op de kaart of versleep de <b>R</b>. Zonder finish wordt het precies de minimale afstand langs de pelgrimsroute; met finish loopt de route door tot de finish (langer mag, korter niet).</div>
+      <label>Tussenpunt (V) <span style="font-weight:400">· de route gaat hierlangs</span></label>
+      <div class="row">
+        <input type="text" id="vq" placeholder="Bv. Houthem of Meerssen">
+        <button id="vqBtn" style="flex:0 0 auto">Zoek</button>
+      </div>
+      <div id="vresults"></div>
+      <div id="viaInfo" class="hint">Geen tussenpunt. Zoek een plaats of tik op <i>+ V op de kaart</i> en versleep de <b>V</b>.</div>
+      <div class="btns"><button id="viaAdd">+ V op de kaart</button><button id="viaDel" disabled>V weghalen</button></div>
       <label>Minimale afstand (km)</label>
       <input type="number" id="target" step="0.001" value="42.195">
       <div class="btns"><button id="resetBtn">↺ Opnieuw beginnen</button></div>
@@ -319,7 +327,8 @@
     return out;
   }
   // Blijf op dezelfde route-relatie zolang dat kan; stap pas over op een andere pelgrimsroute als die ophoudt.
-  const sameRoute = (a, b) => { if (!segRels) return true; for (const r of segRels[a]) if (segRels[b].has(r)) return true; return false; };
+  let freeSwitch = false; // richting tussenpunt: elke pelgrimsroute mag
+  const sameRoute = (a, b) => { if (!segRels || freeSwitch) return true; for (const r of segRels[a]) if (segRels[b].has(r)) return true; return false; };
   function nearestOnRef(p) {
     const all = [];
     refSegs.forEach((seg, si) => { let bd = Infinity, bp = 0; for (let pi = 0; pi < seg.length; pi++) { const d = hav(p, seg[pi]); if (d < bd) { bd = d; bp = pi; } } all.push({ si, pi: bp, d: bd }); });
@@ -388,7 +397,20 @@
   const icon = (txt, col) => L.divIcon({ className: '', html: `<div class="pin" style="background:${col}">${txt}</div>`, iconSize: [26, 26], iconAnchor: [13, 13] });
   const startM = L.marker(state.start, { draggable: false, icon: icon('S', '#1f4e8c') }).addTo(map);
   const endM = L.marker(state.end, { draggable: true, icon: icon('R', '#242428') }).addTo(map);
+  const VIA_COL = '#7a3fb0';
+  const viaIcon = () => icon('V', VIA_COL);
   let viaMs = [];
+  function setVia(p, name) { // één tussenpunt; null = weghalen
+    viaMs.forEach(m => map.removeLayer(m)); viaMs = [];
+    if (p) {
+      const m = L.marker(p, { draggable: true, icon: viaIcon(), zIndexOffset: 400 }).addTo(map);
+      m.on('dragend', () => { viaName = ''; save(); renderVia(); autoRoute(); });
+      viaMs.push(m);
+    }
+    viaName = p ? (name || '') : '';
+    store.set('viaName', viaName);
+  }
+  let viaName = store.get('viaName', '');
   const refLine = L.polyline([], { color: '#5b8bd0', weight: 3, opacity: .45, dashArray: '2 6' }).addTo(map);
   const prevLine = L.polyline([], { color: '#555', weight: 3, opacity: .6 }).addTo(map);
   const fullLine = L.polyline([], { color: '#888', weight: 4, opacity: .6, dashArray: '6 6' }).addTo(map);
@@ -400,6 +422,15 @@
 
   const ll = m => { const p = m.getLatLng(); return [+p.lat.toFixed(6), +p.lng.toFixed(6)]; };
   function save() { state = { start: ll(startM), end: ll(endM), via: viaMs.map(ll) }; store.set('points', state); }
+  if (state.via && state.via.length) setVia(state.via[0], store.get('viaName', ''));
+  function renderVia() {
+    const has = viaMs.length > 0;
+    $('viaDel').disabled = !has;
+    $('viaAdd').textContent = has ? 'V naar midden route' : '+ V op de kaart';
+    $('viaInfo').innerHTML = has
+      ? `Route gaat via <b>${esc(viaName || 'het tussenpunt')}</b> (paarse <b>V</b>; versleep hem om te verleggen). Via pelgrimsroutes waar dat kan.`
+      : 'Geen tussenpunt. Zoek een plaats of tik op <i>+ V op de kaart</i> en versleep de <b>V</b>.';
+  }
   endM.on('dragend', () => { save(); autoRoute(); });
 
   // Tik op de kaart = finish daar leggen. De start ligt vast op de finish van de laatst gelopen etappe.
@@ -548,29 +579,56 @@
   });
 
   // ---------- zoeken ----------
-  async function search() {
-    const q = $('q').value.trim(); if (!q) return;
-    $('results').innerHTML = '<div>Zoeken…</div>';
+  async function search(inputId = 'q', resId = 'results', onPick = null) {
+    const q = $(inputId).value.trim(); if (!q) return;
+    const res = $(resId);
+    res.innerHTML = '<div>Zoeken…</div>';
     try {
       const r = await fetch('https://nominatim.openstreetmap.org/search?format=json&limit=6&countrycodes=nl,be,lu,de,fr,es,pt,ch&accept-language=nl&q=' + encodeURIComponent(q));
       const js = await r.json();
-      $('results').innerHTML = '';
-      if (!js.length) { $('results').innerHTML = '<div>Niets gevonden.</div>'; return; }
+      res.innerHTML = '';
+      if (!js.length) { res.innerHTML = '<div>Niets gevonden.</div>'; return; }
       js.forEach(x => {
         const d = document.createElement('div');
         d.textContent = x.display_name;
         const p = [+x.lat, +x.lon];
         d.onclick = () => {
-          $('results').innerHTML = '';
-          $('q').value = x.display_name.split(',')[0];
-          endM.setLatLng(p); save(); autoRoute();
+          res.innerHTML = '';
+          $(inputId).value = x.display_name.split(',')[0];
+          if (onPick) onPick(p, x.display_name.split(',')[0]);
+          else { endM.setLatLng(p); save(); autoRoute(); }
         };
-        $('results').appendChild(d);
+        res.appendChild(d);
       });
-    } catch (e) { $('results').innerHTML = '<div class="warn">Zoeken mislukt (geen internet?).</div>'; }
+    } catch (e) { res.innerHTML = '<div class="warn">Zoeken mislukt (geen internet?).</div>'; }
   }
-  $('qBtn').onclick = search;
+  $('qBtn').onclick = () => search();
   $('q').addEventListener('keydown', e => { if (e.key === 'Enter') search(); });
+  const pickVia = (p, name) => { setVia(p, name); save(); renderVia(); autoRoute(); };
+  $('vqBtn').onclick = () => search('vq', 'vresults', pickVia);
+  $('vq').addEventListener('keydown', e => { if (e.key === 'Enter') search('vq', 'vresults', pickVia); });
+  $('viaAdd').onclick = () => {
+    let p;
+    if (routePts && routePts.length > 1) { const c = cumul(routePts); p = pointAt(routePts, c, c[c.length - 1] / 2); }
+    else { const a = ll(startM), b = ll(endM); p = hasFinish() ? [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2] : [a[0] - 0.08, a[1]]; }
+    pickVia([+p[0].toFixed(6), +p[1].toFixed(6)], '');
+    map.setView(p, Math.max(map.getZoom(), 12));
+  };
+  $('viaDel').onclick = () => { setVia(null); $('vq').value = ''; save(); renderVia(); autoRoute(); };
+  // Voorstel voor een tussenpunt van de volgende etappe (gedeeld, via etappes/volgende.json). Eén keer per voorstel toepassen.
+  async function loadViaSuggestion() {
+    try {
+      const r = await fetch('etappes/volgende.json?t=' + Date.now(), { cache: 'no-store' });
+      if (!r.ok) return;
+      const js = await r.json(), v = js && js.via;
+      if (!v || !isFinite(v.lat) || !isFinite(v.lon)) return;
+      if (js.etappe != null && String(js.etappe) !== supplyKey()) return; // voorstel hoort bij een andere etappe
+      const key = `${v.lat},${v.lon},${v.naam || ''}`;
+      if (store.get('viaSuggest', null) === key) return;
+      store.set('viaSuggest', key);
+      setVia([+v.lat, +v.lon], v.naam || ''); save(); renderVia(); autoRoute();
+    } catch (e) { /* geen voorstel */ }
+  }
 
   // ---------- eigen routering ----------
   async function routeBRouter(seq, profile) {
@@ -592,9 +650,49 @@
   let timer = null, seqNo = 0;
   function autoRoute() { clearTimeout(timer); timer = setTimeout(doRoute, 350); }
 
+  async function ownRoute(seq) { // eigen routering (BRouter, met OSRM als reserve)
+    const [engine, prof] = $('profile').value.split(':');
+    try { return { pts: engine === 'osrm' ? await routeOSRM(seq) : await routeBRouter(seq, prof), note: '' }; }
+    catch (e) {
+      if (engine !== 'brouter') throw e;
+      return { pts: await routeOSRM(seq), note: `<div class="warn">BRouter gaf een fout; OSRM-voetgangersroute gebruikt.</div>` };
+    }
+  }
+  // Eén stuk langs de officiële route, van 'start' richting 'goal' (met finish: tot de finish, desnoods aangevuld met heen-en-terug).
+  function refLeg(start, goal, target, cut, toGoal, label = 'Startpunt', pre = 0) {
+    let note = '';
+    const f = followReference(start, goal, target, cut, $('refReverse').checked, toGoal ? 1500 : 400);
+    let pts = f.pts;
+    if (toGoal) {
+      if (!f.reachedGoal) {
+        note += `<div class="warn">Het richtpunt ligt niet aan deze pelgrimsroute (of verder dan de opgehaalde routedata). Zet het richtpunt op of vlak bij de route; nu afgeknipt op de doelafstand.</div>`;
+        pts = cutAt(pts, target);
+      } else {
+        const l0 = len(pts);
+        if (f.goalDist > 300) note += `<div class="hint">Finish op het punt van de route het dichtst bij het richtpunt (${Math.round(f.goalDist)} m ervandaan).</div>`;
+        if (l0 < target) { // te kort: voorbij het richtpunt doorlopen en terug
+          const half = (target - l0) / 2 + 25;
+          const ext = cutAt(f.beyond || [], half);
+          if (ext.length > 1 && len(ext) >= half - 50) {
+            pts = pts.concat(ext.slice(1), ext.slice(0, -1).reverse());
+            note += `<div class="hint">Route tot het richtpunt is ${((l0 + pre) / 1000).toFixed(1)} km; aangevuld met een heen-en-terug van ${(2 * len(ext) / 1000).toFixed(1)} km voorbij het richtpunt.</div>`;
+          } else {
+            note += `<div class="warn">Route tot het richtpunt is maar ${((l0 + pre) / 1000).toFixed(1)} km en kon niet worden aangevuld. Zet het richtpunt verder weg.</div>`;
+          }
+        }
+      }
+    }
+    if (f.offset > 150) note += `<div class="warn">${label} ligt ${f.offset < 2000 ? Math.round(f.offset) + ' m' : (f.offset / 1000).toFixed(1) + ' km'} naast de officiële route; de etappe gaat verder vanaf het dichtstbijzijnde punt van de route.</div>`;
+    if (pts.length < 2) throw new Error('Kon de officiële route vanaf dit punt niet volgen.');
+    const l = len(pts);
+    if (l < target - 50 && !f.reachedGoal && f.stop === 'einde')
+      note += `<div class="warn">De routedata stopt na ${(l / 1000).toFixed(1)} km (gat of einde van de route). Zet een tweede route aan in de lijst, laad een officiële GPX, of zet de etappe vanaf de gele stip verder met eigen routering.</div>`;
+    return { pts, note };
+  }
+
   async function doRoute() {
     const my = ++seqNo;
-    const start = ll(startM), goal = ll(endM);
+    const start = ll(startM), goal = ll(endM), via = viaMs.length ? ll(viaMs[0]) : null;
     const target = parseFloat($('target').value) * 1000 || 42195;
     const toGoal = hasFinish();
     const cut = !toGoal;
@@ -607,43 +705,40 @@
         if (my !== seqNo) return;
       }
       if ($('followRef').checked && refSegs) {
-        const f = followReference(start, goal, target, cut, $('refReverse').checked, toGoal ? 1500 : 400);
-        pts = f.pts; lastMode = 'ref';
-        if (toGoal) {
-          if (!f.reachedGoal) {
-            note += `<div class="warn">Het richtpunt ligt niet aan deze pelgrimsroute (of verder dan de opgehaalde routedata). Zet het richtpunt op of vlak bij de route; nu afgeknipt op de doelafstand.</div>`;
-            pts = cutAt(pts, target);
+        lastMode = 'ref';
+        if (via) {
+          // Stuk 1: van de start naar het tussenpunt, over welke pelgrimsroute dan ook.
+          let l1 = null, f1 = null;
+          freeSwitch = true;
+          try { f1 = followReference(start, via, 0, false, $('refReverse').checked, 1500); } finally { freeSwitch = false; }
+          if (f1 && f1.reachedGoal && f1.pts.length > 1) {
+            l1 = f1.pts;
+            if (f1.offset > 150) note += `<div class="warn">Startpunt ligt ${f1.offset < 2000 ? Math.round(f1.offset) + ' m' : (f1.offset / 1000).toFixed(1) + ' km'} naast de officiële route.</div>`;
+            if (f1.goalDist > 300) note += `<div class="hint">Tussenpunt ligt ${Math.round(f1.goalDist)} m naast de pelgrimsroute; de route gaat over het dichtstbijzijnde punt.</div>`;
           } else {
-            const l0 = len(pts);
-            if (f.goalDist > 300) note += `<div class="hint">Finish op het punt van de route het dichtst bij het richtpunt (${Math.round(f.goalDist)} m ervandaan).</div>`;
-            if (l0 < target) { // te kort: voorbij het richtpunt doorlopen en terug
-              const half = (target - l0) / 2 + 25;
-              const ext = cutAt(f.beyond || [], half);
-              if (ext.length > 1 && len(ext) >= half - 50) {
-                pts = pts.concat(ext.slice(1), ext.slice(0, -1).reverse());
-                note += `<div class="hint">Route tot het richtpunt is ${(l0 / 1000).toFixed(1)} km; aangevuld met een heen-en-terug van ${(2 * len(ext) / 1000).toFixed(1)} km voorbij het richtpunt.</div>`;
-              } else {
-                note += `<div class="warn">Route tot het richtpunt is maar ${(l0 / 1000).toFixed(1)} km en kon niet worden aangevuld. Zet het richtpunt verder weg.</div>`;
-              }
-            }
+            const o = await ownRoute([start, via]);
+            if (my !== seqNo) return;
+            l1 = o.pts; lastMode = 'mix';
+            note += `<div class="warn"><b>Let op:</b> naar het tussenpunt loopt geen aaneengesloten pelgrimsroute; dat stuk (${(len(l1) / 1000).toFixed(1)} km) is <b>eigen routering</b>. Zet de V op of vlak bij een pelgrimsroute om dat te voorkomen.</div>` + o.note;
           }
+          // Stuk 2: van het tussenpunt verder naar de finish (of tot de afstand vol is).
+          const rest = target - len(l1);
+          if (cut && rest <= 50) pts = l1;
+          else {
+            const r2 = refLeg(l1[l1.length - 1], goal, Math.max(rest, 0), cut, toGoal, 'Tussenpunt', len(l1));
+            pts = l1.concat(r2.pts.slice(1)); note += r2.note;
+          }
+        } else {
+          const r = refLeg(start, goal, target, cut, toGoal);
+          pts = r.pts; note += r.note;
         }
-        if (f.offset > 150) note += `<div class="warn">Startpunt ligt ${f.offset < 2000 ? Math.round(f.offset) + ' m' : (f.offset / 1000).toFixed(1) + ' km'} naast de officiële route; de etappe begint op het dichtstbijzijnde punt van de route.</div>`;
-        if (pts.length < 2) throw new Error('Kon de officiële route vanaf dit startpunt niet volgen.');
-        const l = len(pts);
-        if (l < target - 50 && !f.reachedGoal && f.stop === 'einde')
-          note += `<div class="warn">De routedata stopt na ${(l / 1000).toFixed(1)} km (gat of einde van de route). Zet een tweede route aan in de lijst, laad een officiële GPX, of zet de etappe vanaf de gele stip verder met eigen routering.</div>`;
       } else {
         lastMode = 'own';
         note += `<div class="warn"><b>Let op:</b> eigen routering, géén officiële pelgrimsroute.</div>`;
         const seq = [start, ...viaMs.map(ll), goal];
         if (hav(start, goal) > 150000) throw new Error('Richtpunt ligt te ver weg voor eigen routering; zet het richtpunt dichterbij of volg de officiële route.');
-        const [engine, prof] = $('profile').value.split(':');
-        try { pts = engine === 'osrm' ? await routeOSRM(seq) : await routeBRouter(seq, prof); }
-        catch (e) {
-          if (engine !== 'brouter') throw e;
-          pts = await routeOSRM(seq); note += `<div class="warn">BRouter gaf een fout; OSRM-voetgangersroute gebruikt.</div>`;
-        }
+        const o = await ownRoute(seq);
+        pts = o.pts; note += o.note;
       }
       if (my !== seqNo) return;
       fullPts = pts;
@@ -677,7 +772,7 @@
     finishM.setLatLng([end[0], end[1]]).addTo(map).bindTooltip('Finish etappe');
     const up = ascent(routePts);
     let msg = '';
-    $('stats').innerHTML = `<div class="tiles"><div>Afstand<b>${(total / 1000).toFixed(2)} km</b></div><div>Stijgen<b>${up ? Math.round(up) + ' m' : '–'}</b></div><div>Route<b style="font-size:15px;padding-top:5px">${lastMode === 'ref' ? 'Officieel' : 'Eigen'}</b></div></div>
+    $('stats').innerHTML = `<div class="tiles"><div>Afstand<b>${(total / 1000).toFixed(2)} km</b></div><div>Stijgen<b>${up ? Math.round(up) + ' m' : '–'}</b></div><div>Route<b style="font-size:15px;padding-top:5px">${lastMode === 'ref' ? 'Officieel' : lastMode === 'mix' ? 'Deels eigen' : 'Eigen'}</b></div></div>
       <div class="hint" style="margin-top:0">Finish (gele stip): ${end[0].toFixed(5)}, ${end[1].toFixed(5)}</div>` + msg + note;
     drawSupply(); renderNav();
     if (fit) map.fitBounds(routeLine.getBounds(), { padding: [30, 30], maxZoom: 14 });
@@ -1052,10 +1147,13 @@
         $('stageNo').value = (l.nr || walked.length) + 1; $('stageNo').dispatchEvent(new Event('input'));
         endM.setLatLng(SANTIAGO); $('q').value = '';
         supplyKm = null; store.set('supplyKm', null);
+        setVia(null); $('vq').value = '';
         store.set('startFrom', key);
       }
       save(); map.setView([e[0], e[1]], 11);
     }
+    renderVia();
+    await loadViaSuggestion();
     autoRoute();
   }
   function renderWalked() {
@@ -1168,6 +1266,7 @@ ${trkpts}
   // Opnieuw beginnen: finish wissen, afstand terug naar een marathon, start blijft de finish van de laatst gelopen etappe.
   $('resetBtn').onclick = () => {
     endM.setLatLng(SANTIAGO); $('q').value = ''; $('results').innerHTML = '';
+    setVia(null); $('vq').value = ''; renderVia();
     $('target').value = '42.195'; saveSettings(); save();
     map.setView(ll(startM), 11); doRoute();
   };
